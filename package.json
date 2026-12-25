@@ -1,17 +1,29 @@
 {
   "name": "codraw",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Live collaborative whiteboard with persistent rooms",
+  "main": "server/index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node --env-file-if-exists=.env server/index.js",
+    "test": "node --test test/*.test.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "@socket.io/redis-adapter": "^8.3.0",
     "express": "^5.2.1",
+    "express-rate-limit": "^8.7.6",
+    "jsonwebtoken": "^9.0.3",
+    "mongodb": "^7.10.1",
+    "redis": "^4.7.0",
     "socket.io": "^4.8.1"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.1"
   }
 }

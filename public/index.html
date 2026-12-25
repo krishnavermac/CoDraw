@@ -11,6 +11,9 @@
   <div class="topbar">
     <div class="brand">🟦 CoDraw <span id="roomIdLabel" class="room-label"></span></div>
     <div class="top-actions">
+      <span id="status" role="status">Connecting…</span>
+      <button id="exportBtn" class="btn" title="Download visible area as PNG">PNG</button>
+      <button id="printBtn" class="btn" title="Print or save visible area as PDF">Print</button>
       <button id="shareBtn" class="btn">Share board</button>
       <button id="clearBtnTop" class="btn">Clear</button>
     </div>
@@ -22,6 +25,7 @@
     <button class="tool-btn" data-tool="rect" title="Rectangle">▭</button>
     <button class="tool-btn" data-tool="circle" title="Circle">◯</button>
     <button class="tool-btn" data-tool="line" title="Line">⤡</button>
+    <button class="tool-btn" data-tool="text" title="Text">T</button>
     <button class="tool-btn" data-tool="pan" title="Hand / Pan">✋</button>
 
     <div class="separator"></div>
@@ -50,10 +54,18 @@
 
   <div id="canvasWrap">
     <canvas id="board"></canvas>
-    <canvas id="overlay"></canvas>
   </div>
 
   <div id="cursors"></div>
+
+  <dialog id="login">
+    <form id="loginForm">
+      <h2>Join CoDraw</h2>
+      <label>Board password <input id="password" type="password" autocomplete="current-password" required></label>
+      <p id="loginError" role="alert"></p>
+      <button class="btn">Join board</button>
+    </form>
+  </dialog>
 
   <script src="/socket.io/socket.io.js"></script>
   <script src="script.js"></script>

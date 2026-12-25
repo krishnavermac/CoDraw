@@ -1,406 +1,420 @@
-const socket = io();
-
-function makeId(n=6){
-  const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
-  return Array.from({length:n}).map(()=>chars[Math.floor(Math.random()*chars.length)]).join("");
-}
-
-let roomId = new URLSearchParams(window.location.search).get("room");
-if (!roomId) {
-  roomId = makeId(6);
-  history.replaceState({}, "", "?room=" + roomId);
-}
-document.getElementById("roomIdLabel").textContent = roomId;
-socket.emit("join", roomId);
-
-const wrap = document.getElementById("canvasWrap");
-const board = document.getElementById("board");
-const overlay = document.getElementById("overlay");
+const $ = id => document.getElementById(id);
+const socket = io({ autoConnect: false });
+const board = $("board");
+const wrap = $("canvasWrap");
 const ctx = board.getContext("2d");
-const octx = overlay.getContext("2d");
+const saved = document.createElement("canvas");
+const ink = saved.getContext("2d");
+const cursors = new Map();
+const previews = new Map();
+let room = new URLSearchParams(location.search).get("room");
+if (!room) {
+  room = Array.from(crypto.getRandomValues(new Uint8Array(12)),
+    n => n.toString(16).padStart(2, "0")).join("");
+  history.replaceState({}, "", "?room=" + room);
+}
+$("roomIdLabel").textContent = room;
+$("roomIdLabel").title = room;
 
-const colorPicker = document.getElementById("colorPicker");
-const brushSize = document.getElementById("brushSize");
-const undoBtn = document.getElementById("undoBtn");
-const redoBtn = document.getElementById("redoBtn");
-const shareBtn = document.getElementById("shareBtn");
-const clearBtnTop = document.getElementById("clearBtnTop");
-const zoomLabel = document.getElementById("zoomLabel");
-const zoomInBtn = document.getElementById("zoomIn");
-const zoomOutBtn = document.getElementById("zoomOut");
-const toolButtons = document.querySelectorAll(".tool-btn");
-const cursorsContainer = document.getElementById("cursors");
+let actions = [], rev = 0, canRedo = false, ready = false;
+let scale = 1, tx = 0, ty = 0, tool = "pen";
+let drag = null, editor = null, lastCursor = -Infinity, frame = 0;
+let highest = 0, messageTimer;
+const style = () => ({ color: $("colorPicker").value, size: +$("brushSize").value });
+const screen = p => ({ x: p.x * scale + tx, y: p.y * scale + ty });
 
-let scale = 1;
-let tx = 0, ty = 0;           
-let tool = "pen";
-let drawing = false;
-let panning = false;
-let panLast = null;
-let currentStroke = null;     
-let start = null;
-let currentColor = colorPicker.value;
-let currentSize = parseInt(brushSize.value,10);
-let roomActions = [];         
+function world(x, y) {
+  const r = wrap.getBoundingClientRect();
+  return { x: (x - r.left - tx) / scale, y: (y - r.top - ty) / scale };
+}
+
+function status(text, warn = false) {
+  clearTimeout(messageTimer);
+  $("status").textContent = text;
+  $("status").classList.toggle("warn", warn);
+}
+
+function controls() {
+  $("undoBtn").disabled = !ready || !actions.length;
+  $("redoBtn").disabled = !ready || !canRedo;
+  $("clearBtnTop").disabled = !ready || !(actions.length || canRedo);
+}
+
+function paint(c, { type, payload: p }) {
+  c.save();
+  c.setTransform(scale, 0, 0, scale, tx, ty);
+  c.globalCompositeOperation = p.tool === "eraser" ? "destination-out" : "source-over";
+  c.fillStyle = c.strokeStyle = p.color;
+  c.lineWidth = p.size;
+  c.lineCap = c.lineJoin = "round";
+  c.beginPath();
+  if (type === "text") {
+    c.font = Math.max(12, p.size * 6) + "px sans-serif";
+    c.textBaseline = "top";
+    c.fillText(p.text, p.x, p.y);
+  } else if (type === "stroke") {
+    const [a] = p.points;
+    if (p.points.length === 1) {
+      c.arc(a.x, a.y, p.size / 2, 0, Math.PI * 2);
+      c.fill();
+    } else {
+      c.moveTo(a.x, a.y);
+      for (const q of p.points) c.lineTo(q.x, q.y);
+      c.stroke();
+    }
+  } else if (p.tool === "rect") {
+    c.strokeRect(p.x, p.y, p.w, p.h);
+  } else if (p.tool === "circle") {
+    c.arc(p.cx, p.cy, p.r, 0, Math.PI * 2);
+    c.stroke();
+  } else {
+    c.moveTo(p.x1, p.y1);
+    c.lineTo(p.x2, p.y2);
+    c.stroke();
+  }
+  c.restore();
+}
+
+function shape(a, b, brush) {
+  const w = Math.abs(a.x - b.x), h = Math.abs(a.y - b.y);
+  const p = { ...brush };
+  if (p.tool === "rect") Object.assign(p, { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w, h });
+  if (p.tool === "circle") Object.assign(p, { cx: (a.x+b.x)/2, cy: (a.y+b.y)/2, r: Math.max(w,h)/2 });
+  if (p.tool === "line") Object.assign(p, { x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+  return { type: "shape", payload: p };
+}
+
+// Keep transient strokes separate from the image confirmed by the server.
+function render() {
+  if (frame) return;
+  frame = requestAnimationFrame(() => {
+    frame = 0;
+    ctx.clearRect(0, 0, board.width, board.height);
+    ctx.drawImage(saved, 0, 0);
+    for (const item of previews.values()) paint(ctx, item.action);
+    if (drag?.action) paint(ctx, drag.action);
+  });
+}
+
+function positionCursor(item) {
+  const p = screen(item);
+  item.el.style.left = p.x + "px";
+  item.el.style.top = p.y + "px";
+}
+
+function rebuild() {
+  ink.clearRect(0, 0, saved.width, saved.height);
+  for (const a of actions) paint(ink, a);
+  cursors.forEach(positionCursor);
+  render();
+}
 
 function resize() {
-  const w = wrap.clientWidth;
-  const h = wrap.clientHeight;
-  board.width = w;
-  board.height = h;
-  overlay.width = w;
-  overlay.height = h;
-  redrawAll();
+  board.width = saved.width = wrap.clientWidth;
+  board.height = saved.height = wrap.clientHeight;
+  rebuild();
 }
-window.addEventListener("resize", resize);
-resize();
 
-function applyTransformTo(ctx) {
-  ctx.setTransform(scale, 0, 0, scale, tx, ty);
-}
-function resetTransform(ctx) {
-  ctx.setTransform(1,0,0,1,0,0);
-}
-function screenToWorld(clientX, clientY) {
+function zoom(factor, x, y) {
   const r = wrap.getBoundingClientRect();
-  const sx = clientX - r.left;
-  const sy = clientY - r.top;
-  return { x: (sx - tx) / scale, y: (sy - ty) / scale };
-}
-function worldToScreen(wx, wy) {
-  return { x: wx * scale + tx, y: wy * scale + ty };
-}
-
-toolButtons.forEach(btn => {
-  btn.addEventListener("click", () => {
-    toolButtons.forEach(b=>b.classList.remove("active"));
-    btn.classList.add("active");
-    tool = btn.dataset.tool;
-  });
-});
-document.querySelector('.tool-btn[data-tool="pen"]').classList.add("active");
-
-colorPicker.addEventListener("change", ()=> currentColor = colorPicker.value);
-brushSize.addEventListener("change", ()=> currentSize = parseInt(brushSize.value,10));
-
-shareBtn.addEventListener("click", async ()=>{
-  try {
-    await navigator.clipboard.writeText(window.location.href);
-    shareBtn.textContent = "Link copied!";
-    setTimeout(()=> shareBtn.textContent = "Share board",1400);
-  } catch {
-    alert("Copy this link: " + window.location.href);
-  }
-});
-
-clearBtnTop.addEventListener("click", ()=>{
-  socket.emit("clear");
-});
-
-function setScale(newScale, centerClientX=null, centerClientY=null) {
-  if (centerClientX !== null && centerClientY !== null) { 
-    const r = wrap.getBoundingClientRect();
-    const sx = centerClientX - r.left;
-    const sy = centerClientY - r.top;
-    const worldX = (sx - tx) / scale;
-    const worldY = (sy - ty) / scale;
-    scale = Math.max(0.25, Math.min(4, newScale));
-    tx = sx - worldX * scale;
-    ty = sy - worldY * scale;
-  } else {
-    scale = Math.max(0.25, Math.min(4, newScale));
-  }
-  zoomLabel.textContent = Math.round(scale * 100) + "%";
-  redrawAll(); 
-}
-zoomInBtn?.addEventListener("click", ()=> setScale(scale * 1.2, wrap.clientWidth/2, wrap.clientHeight/2));
-zoomOutBtn?.addEventListener("click", ()=> setScale(scale / 1.2, wrap.clientWidth/2, wrap.clientHeight/2));
-
-wrap.addEventListener("wheel", (e) => {
-  e.preventDefault();
-  const factor = e.deltaY < 0 ? 1.12 : 1/1.12;
-  setScale(scale * factor, e.clientX, e.clientY);
-}, { passive: false });
-
-function drawStrokeLocal(stroke) {
-  if (!stroke || !stroke.points) return;
-  applyTransformTo(ctx);
-  ctx.globalCompositeOperation = stroke.tool === "eraser" ? "destination-out" : "source-over";
-  ctx.strokeStyle = stroke.color;
-  ctx.lineWidth = stroke.size;
-  ctx.lineCap = "round";
-  ctx.beginPath();
-  stroke.points.forEach((p,i)=>{
-    if (i===0) ctx.moveTo(p.x, p.y);
-    else ctx.lineTo(p.x, p.y);
-  });
-  ctx.stroke();
-  resetTransform(ctx);
+  x ??= r.left + r.width / 2;
+  y ??= r.top + r.height / 2;
+  const anchor = world(x, y);
+  scale = Math.max(0.25, Math.min(4, scale * factor));
+  tx = x - r.left - anchor.x * scale;
+  ty = y - r.top - anchor.y * scale;
+  $("zoomLabel").textContent = Math.round(scale * 100) + "%";
+  rebuild();
 }
 
-function drawSegmentLocal(seg) {
-  applyTransformTo(ctx);
-  ctx.globalCompositeOperation = seg.composite || "source-over";
-  ctx.strokeStyle = seg.color;
-  ctx.lineWidth = seg.size;
-  ctx.lineCap = "round";
-  ctx.beginPath();
-  ctx.moveTo(seg.x1, seg.y1);
-  ctx.lineTo(seg.x2, seg.y2);
-  ctx.stroke();
-  resetTransform(ctx);
+function edit(op, action) {
+  if (!ready || !socket.connected) return;
+  socket.emit("edit", op, action);
 }
 
-function drawShapeLocal(s) {
-  applyTransformTo(ctx);
-  ctx.strokeStyle = s.color;
-  ctx.lineWidth = s.size;
-  if (s.tool === 'rect') ctx.strokeRect(s.x, s.y, s.w, s.h);
-  else if (s.tool === 'circle') {
-    ctx.beginPath();
-    ctx.ellipse(s.cx, s.cy, s.r, s.r, 0, 0, Math.PI*2);
-    ctx.stroke();
-  } else if (s.tool === 'line') {
-    ctx.beginPath();
-    ctx.moveTo(s.x1, s.y1);
-    ctx.lineTo(s.x2, s.y2);
-    ctx.stroke();
-  }
-  resetTransform(ctx);
+function openEditor(e, p) {
+  const input = document.createElement("input");
+  editor = input;
+  input.className = "editor";
+  input.maxLength = 500;
+  input.placeholder = "Type and press Enter";
+  input.style.left = Math.min(e.clientX, innerWidth - 200) + "px";
+  input.style.top = Math.min(e.clientY, innerHeight - 35) + "px";
+  input.onkeydown = ev => {
+    if (ev.key === "Escape") input.value = "";
+    if (ev.key === "Enter" || ev.key === "Escape") input.blur();
+  };
+  input.onblur = () => {
+    const text = input.value.trim();
+    input.remove();
+    editor = null;
+    if (text) edit("add", { type: "text", payload: { ...p, ...style(), text } });
+  };
+  document.body.append(input);
+  input.focus();
 }
 
-function drawTextLocal(t) {
-  applyTransformTo(ctx);
-  ctx.fillStyle = t.color;
-  const fontSize = Math.max(12, (t.size || 2) * 6);
-  ctx.font = `${fontSize}px sans-serif`;
-  ctx.textBaseline = "top";
-  ctx.fillText(t.text, t.x, t.y);
-  resetTransform(ctx);
-}
-
-function clearOverlay() {
-  octx.setTransform(1,0,0,1,0,0);
-  octx.clearRect(0,0,overlay.width,overlay.height);
-}
-function previewShape(toolName, x0, y0, x1, y1) {
-  clearOverlay();
-  octx.setTransform(scale,0,0,scale,tx,ty);
-  octx.strokeStyle = currentColor;
-  octx.lineWidth = currentSize;
-  octx.lineCap = "round";
-  if (toolName === "rect") {
-    const x = Math.min(x0,x1), y = Math.min(y0,y1), w = Math.abs(x1-x0), h = Math.abs(y1-y0);
-    octx.strokeRect(x,y,w,h);
-  } else if (toolName === "circle") {
-    const cx = (x0+x1)/2, cy = (y0+y1)/2, r = Math.max(Math.abs(x1-x0), Math.abs(y1-y0))/2;
-    octx.beginPath(); octx.arc(cx,cy,r,0,Math.PI*2); octx.stroke();
-  } else if (toolName === "line") {
-    octx.beginPath(); octx.moveTo(x0,y0); octx.lineTo(x1,y1); octx.stroke();
-  }
-}
-
-function createTextEditor(worldX, worldY) {
-  const wrapRect = wrap.getBoundingClientRect();
-  const scr = worldToScreen(worldX, worldY);
-  const editor = document.createElement("div");
-  editor.contentEditable = true;
-  editor.style.position = "absolute";
-  editor.style.left = (wrapRect.left + scr.x) + "px";
-  editor.style.top = (wrapRect.top + scr.y) + "px";
-  editor.style.minWidth = "100px";
-  editor.style.padding = "6px";
-  editor.style.background = "rgba(255,255,255,0.98)";
-  editor.style.border = "1px solid #ddd";
-  editor.style.borderRadius = "6px";
-  editor.style.zIndex = 99999;
-  editor.style.outline = "none";
-  document.body.appendChild(editor);
-  editor.focus();
-
-  function commit() {
-    const text = editor.innerText.trim();
-    if (text.length) {
-      const t = { x: worldX, y: worldY, text, color: currentColor, size: currentSize };
-      socket.emit("text", t);
-      roomActions.push({ type: "text", payload: t });
-      drawTextLocal(t);
-    }
-    editor.remove();
-  }
-
-  editor.addEventListener("blur", commit);
-  editor.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") { ev.preventDefault(); editor.blur(); }
-    else if (ev.key === "Escape") editor.remove();
-  });
-}
-
-let lastPointer = null;
-wrap.addEventListener("pointerdown", (e) => {
-  wrap.setPointerCapture?.(e.pointerId);
-  const p = screenToWorld(e.clientX, e.clientY);
-  lastPointer = { x: e.clientX, y: e.clientY };
-  if (tool === "pan") {
-    panning = true;
-    return;
-  }
-
-  drawing = true;
-  start = p;
-
+wrap.onpointerdown = e => {
+  if (drag || e.button !== 0 || !e.isPrimary) return;
+  editor?.blur();
+  const p = world(e.clientX, e.clientY);
+  if (!ready && tool !== "pan") return;
   if (tool === "text") {
-    createTextEditor(p.x, p.y);
-    drawing = false;
-    return;
+    e.preventDefault();
+    return openEditor(e, p);
   }
-
+  wrap.setPointerCapture(e.pointerId);
+  const brush = { tool, ...style() };
+  drag = { id: e.pointerId, start: p, x: e.clientX, y: e.clientY, brush };
   if (tool === "pen" || tool === "eraser") {
-    currentStroke = { tool, color: currentColor, size: currentSize, points: [ { x: p.x, y: p.y } ] };
+    drag.action = { type: "stroke", payload: { ...brush, points: [p] } };
+    render();
   }
-});
+};
 
-wrap.addEventListener("pointermove", (e) => {
-  const p = screenToWorld(e.clientX, e.clientY);
-
-  socket.emit("cursor", { x: p.x, y: p.y });
-
-  if (panning && lastPointer) {
-    const dx = e.clientX - lastPointer.x;
-    const dy = e.clientY - lastPointer.y;
-    tx += dx;
-    ty += dy;
-    lastPointer = { x: e.clientX, y: e.clientY };
-    redrawAll();
-    return;
+function move(e, final = false) {
+  const p = world(e.clientX, e.clientY);
+  const now = performance.now();
+  if (ready && now - lastCursor >= 33) {
+    socket.volatile.emit("cursor", p);
+    lastCursor = now;
   }
-
-  if (!drawing) return;
-
-  if (tool === "pen" || tool === "eraser") {
-    currentStroke.points.push({ x: p.x, y: p.y });
-    const len = currentStroke.points.length;
-    if (len >= 2) {
-      const a = currentStroke.points[len-2];
-      const b = currentStroke.points[len-1];
-      const seg = {
-        action: "line",
-        x1: a.x, y1: a.y,
-        x2: b.x, y2: b.y,
-        color: currentStroke.color,
-        size: currentStroke.size,
-        composite: currentStroke.tool === "eraser" ? "destination-out" : "source-over"
-      };
-      drawSegmentLocal(seg);
-      socket.emit("draw", seg); 
+  if (!drag || drag.id !== e.pointerId) return;
+  if (drag.brush.tool === "pan") {
+    tx += e.clientX - drag.x;
+    ty += e.clientY - drag.y;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+    return rebuild();
+  }
+  if (drag.action?.type === "stroke") {
+    const points = drag.action.payload.points;
+    const a = points.at(-1);
+    if (a.x === p.x && a.y === p.y) return;
+    if (points.length >= 10000) {
+      finish();
+      return;
     }
-  } else if (tool === "rect" || tool === "circle" || tool === "line") {
-    previewShape(tool, start.x, start.y, p.x, p.y);
+    points.push(p);
+    if (!final) socket.volatile.emit("draw", {
+      ...drag.brush, x1: a.x, y1: a.y, x2: p.x, y2: p.y
+    });
+  } else drag.action = shape(drag.start, p, drag.brush);
+  render();
+}
+
+function finish() {
+  if (drag?.action) {
+    previews.set(socket.id, { action: drag.action, time: Date.now() });
+    edit("add", drag.action);
   }
+  drag = null;
+  render();
+}
+
+function cancel() {
+  if (drag?.action && ready) socket.emit("cancel");
+  drag = null;
+  render();
+}
+
+wrap.onpointermove = e => move(e);
+wrap.onpointerup = e => {
+  if (e.pointerId !== drag?.id) return;
+  move(e, true);
+  finish();
+};
+wrap.onpointercancel = wrap.onlostpointercapture = e => {
+  if (drag?.id === e.pointerId) cancel();
+};
+wrap.addEventListener("wheel", e => {
+  e.preventDefault();
+  if (!drag) zoom(e.deltaY < 0 ? 1.12 : 1 / 1.12, e.clientX, e.clientY);
+}, { passive: false });
+window.addEventListener("resize", resize);
+$("zoomIn").onclick = () => zoom(1.2);
+$("zoomOut").onclick = () => zoom(1 / 1.2);
+$("undoBtn").onclick = () => edit("undo");
+$("redoBtn").onclick = () => edit("redo");
+$("clearBtnTop").onclick = () => {
+  if (confirm("Clear the board and undo history for everyone?")) edit("clear");
+};
+const tools = document.querySelectorAll(".tool-btn");
+tools.forEach(btn => {
+  btn.onclick = () => {
+    tool = btn.dataset.tool;
+    tools.forEach(b => b.classList.toggle("active", b === btn));
+    board.style.cursor = tool === "pan" ? "grab" : tool === "text" ? "text" : "crosshair";
+  };
 });
+document.querySelector('[data-tool="pen"]').click();
 
-wrap.addEventListener("pointerup", (e) => {
-  wrap.releasePointerCapture?.(e.pointerId);
-  lastPointer = null;
-  if (panning) { panning = false; return; }
-  if (!drawing) return;
-  drawing = false;
-  const p = screenToWorld(e.clientX, e.clientY);
-
-  if (tool === "pen" || tool === "eraser") {
-    if (currentStroke) {
-      socket.emit("stroke", currentStroke);
-      roomActions.push({ type: "stroke", payload: currentStroke });
-      drawStrokeLocal(currentStroke);
-    }
-    currentStroke = null;
-  } else if (tool === "rect" || tool === "circle" || tool === "line") {
-    clearOverlay();
-    const shape = { tool, color: currentColor, size: currentSize };
-    if (tool === "rect") {
-      shape.x = Math.min(start.x, p.x);
-      shape.y = Math.min(start.y, p.y);
-      shape.w = Math.abs(p.x - start.x);
-      shape.h = Math.abs(p.y - start.y);
-    } else if (tool === "circle") {
-      shape.cx = (start.x + p.x) / 2;
-      shape.cy = (start.y + p.y) / 2;
-      shape.r = Math.max(Math.abs(p.x - start.x), Math.abs(p.y - start.y)) / 2;
-    } else if (tool === "line") {
-      shape.x1 = start.x; shape.y1 = start.y; shape.x2 = p.x; shape.y2 = p.y;
-    }
-roomActions.push({ type: "shape", payload: shape });
-drawShapeLocal(shape);
-socket.emit("shape", shape);
-
+$("shareBtn").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(location.href);
+    $("shareBtn").textContent = "Copied!";
+    setTimeout(() => $("shareBtn").textContent = "Share board", 1400);
+  } catch {
+    prompt("Copy this board link", location.href);
   }
-});
+};
 
-wrap.addEventListener("pointerleave", () => {
-  drawing = false;
-  panning = false;
-  clearOverlay();
-});
+$("exportBtn").onclick = () => {
+  const out = document.createElement("canvas");
+  out.width = saved.width;
+  out.height = saved.height;
+  const c = out.getContext("2d");
+  c.fillStyle = "#fff";
+  c.fillRect(0, 0, out.width, out.height);
+  c.drawImage(saved, 0, 0);
+  out.toBlob(blob => {
+    if (!blob) return;
+    const link = document.createElement("a");
+    link.download = "CoDraw-" + room + ".png";
+    link.href = URL.createObjectURL(blob);
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  });
+};
+$("printBtn").onclick = () => window.print();
 
-socket.on("draw", (seg) => drawSegmentLocal(seg));
-socket.on("stroke", (stroke) => {
-  roomActions.push({ type: "stroke", payload: stroke });
-  drawStrokeLocal(stroke);
-});
-socket.on("shape", (s) => {
-  roomActions.push({ type: "shape", payload: s });
-  redrawAll();
-});
-
-socket.on("text", (t) => {
-  roomActions.push({ type: "text", payload: t });
-  drawTextLocal(t);
-});
-socket.on("clear", () => {
-  roomActions = [];
-  ctx.setTransform(1,0,0,1,0,0);
-  ctx.clearRect(0,0,board.width,board.height);
-});
-socket.on("init", (actions) => {
-  roomActions = actions.slice();
-  redrawAll();
-});
-socket.on("rebuild", (actions) => {
-  roomActions = actions.slice();
-  redrawAll();
-});
-
-undoBtn.addEventListener("click", ()=> socket.emit("undo"));
-redoBtn.addEventListener("click", ()=> socket.emit("redo"));
-
-const remoteCursors = {};
-socket.on("cursor", (data) => {
-  let el = remoteCursors[data.id];
+function removePreview(id) {
+  if (previews.delete(id)) render();
+}
+function removeCursor(id) {
+  cursors.get(id)?.el.remove();
+  cursors.delete(id);
+  removePreview(id);
+}
+socket.on("cursor", p => {
+  let el = cursors.get(p.id)?.el;
   if (!el) {
     el = document.createElement("div");
     el.className = "remote-cursor";
-    el.innerHTML = `<div class="dot"></div><div class="label">Friend</div>`;
-    cursorsContainer.appendChild(el);
-    remoteCursors[data.id] = el;
+    el.innerHTML = '<div class="dot"></div><div class="label">Friend</div>';
+    $("cursors").append(el);
   }
-  const screen = worldToScreen(data.x, data.y);
-  el.style.left = screen.x + "px";
-  el.style.top = screen.y + "px";
+  const item = { ...p, el, time: Date.now() };
+  cursors.set(p.id, item);
+  positionCursor(item);
 });
-socket.on("cursor-left", (d) => {
-  const el = remoteCursors[d.id];
-  if (el) { el.remove(); delete remoteCursors[d.id]; }
+socket.on("draw", s => {
+  let item = previews.get(s.id);
+  if (!item) {
+    const payload = { tool: s.tool, color: s.color, size: s.size, points: [{ x: s.x1, y: s.y1 }] };
+    item = { action: { type: "stroke", payload } };
+    previews.set(s.id, item);
+  }
+  const points = item.action.payload.points;
+  if (points.length < 10000) points.push({ x: s.x2, y: s.y2 });
+  item.time = Date.now();
+  render();
+});
+socket.on("cancel", removePreview);
+socket.on("cursor-left", removeCursor);
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, item] of previews) if (now - item.time > 5000) removePreview(id);
+  for (const [id, item] of cursors) if (now - item.time > 30000) removeCursor(id);
+}, 1000);
+
+socket.on("connect", () => {
+  highest = 0;
+  status("Loading…");
+  socket.emit("join", room);
+});
+socket.on("disconnect", () => {
+  ready = false;
+  if (editor) { editor.value = ""; editor.blur(); }
+  cancel();
+  previews.clear();
+  cursors.forEach((item, id) => removeCursor(id));
+  controls();
+  status("Offline · edits paused", true);
 });
 
-function redrawAll() {
-  ctx.setTransform(1,0,0,1,0,0);
-  ctx.clearRect(0,0,board.width,board.height);
-  roomActions.forEach(a => {
-    if (a.type === "stroke") drawStrokeLocal(a.payload);
-    else if (a.type === "shape") drawShapeLocal(a.payload);
-    else if (a.type === "text") drawTextLocal(a.payload);
-  });
-  clearOverlay();
+socket.on("init", state => {
+  if (ready && state.rev < rev) return;
+  actions = state.actions;
+  rev = state.rev;
+  canRedo = state.canRedo;
+  previews.clear();
+  rebuild();
+  if (!ready) status("Live");
+  ready = true;
+  controls();
+  if (highest > rev) socket.emit("sync", rev);
+});
+socket.on("change", change => {
+  highest = Math.max(highest, change.rev);
+  if (!ready || change.rev <= rev) return;
+  if (change.rev !== rev + 1) {
+    socket.emit("sync", rev);
+    return;
+  }
+  rev = change.rev;
+  canRedo = change.canRedo;
+  if (change.op === "add" || change.op === "redo") {
+    if (change.op === "add") removePreview(change.owner);
+    actions.push(change.action);
+    paint(ink, change.action);
+    render();
+  } else {
+    if (change.op === "undo") actions.pop();
+    if (change.op === "clear") {
+      actions = [];
+      previews.clear();
+      cancel();
+    }
+    rebuild();
+  }
+  controls();
+});
+
+socket.on("problem", message => {
+  status(message, true);
+  if (!ready) return;
+  removePreview(socket.id);
+  socket.emit("cancel");
+  socket.emit("sync");
+  messageTimer = setTimeout(() => status("Live"), 5000);
+});
+setInterval(() => {
+  if (ready && socket.connected) socket.emit("sync", rev);
+}, 15000);
+
+function login() {
+  status("Sign in required", true);
+  $("login").showModal();
+  $("password").focus();
 }
+socket.on("expired", login);
+socket.on("connect_error", err => {
+  if (err.message === "Sign in required") login();
+  else status("Connection failed · retrying", true);
+});
+$("login").oncancel = e => e.preventDefault();
+$("loginForm").onsubmit = async e => {
+  e.preventDefault();
+  try {
+    const response = await fetch("/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: $("password").value })
+    });
+    if (!response.ok) {
+      $("loginError").textContent = response.status === 429 ? "Wait a minute and retry." : "Incorrect password.";
+      return;
+    }
+    socket.auth = await response.json();
+    $("login").close();
+    $("loginError").textContent = $("password").value = "";
+    socket.connect();
+  } catch {
+    $("loginError").textContent = "Connection failed. Try again.";
+  }
+};
 
-setTimeout(()=> socket.emit("join", roomId), 150);
+controls();
+resize();
+socket.connect();
